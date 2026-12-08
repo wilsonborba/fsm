@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse
+from starlette.responses import Response
+
+from src.presentation.routes.content_response import content_response
 
 from src.domain.models.media_models import DeleteResponse, HealthResponse, MediaListResponse, MediaUploadResponse, StatsResponse
 from src.domain.services.auth_service import AuthenticatedApp, bearer_scheme
@@ -41,16 +43,14 @@ def get_media(
     app: str,
     key: str,
     _: AuthenticatedApp = Depends(_authenticated_app_for_route),
-) -> FileResponse:
-    media_item = request.app.state.media_service.get_media_item(app, key)
-    absolute_path = request.app.state.storage_adapter.absolute_path_for_item(media_item)
-    return FileResponse(
-        absolute_path,
+) -> Response:
+    media_item, content = request.app.state.media_service.open_media(app, key)
+    return content_response(
+        content,
         media_type=media_item.content_type,
+        size_bytes=media_item.size_bytes,
+        headers={"ETag": media_item.checksum_sha256},
         filename=media_item.filename,
-        headers={
-            "ETag": media_item.checksum_sha256,
-        },
     )
 
 
