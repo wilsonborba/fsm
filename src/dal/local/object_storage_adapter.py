@@ -7,20 +7,26 @@ from tempfile import NamedTemporaryFile
 from typing import AsyncIterable, AsyncIterator, List, Optional
 from uuid import uuid4
 
+from starlette.concurrency import iterate_in_threadpool
+
 from src.core.settings import Settings
 from src.core.utils.files import STREAM_BLOCK_BYTES
 from src.dal.local.db import connect
+from src.dal.local.storage_adapter import BlobContent, discard_drive_file, open_blob
+from src.dal.remote.google_drive import GoogleDriveClient
 from src.domain.models.object_models import ObjectItem, SpooledObject
 
 
 class ObjectStorageAdapter:
-    """Key-addressed storage: the caller picks the key, PUT overwrites."""
+    """Key-addressed storage: the caller picks the key, PUT overwrites. The
+    bytes are in Google Drive when ``drive`` is set."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, drive: Optional[GoogleDriveClient] = None):
         self.settings = settings
         self.storage_root = settings.storage_root
         self.data_root = settings.data_root
         self.db_path = self.data_root / "fsm.db"
+        self.drive = drive
 
     def ensure_runtime_directories(self) -> None:
         self.storage_root.mkdir(parents=True, exist_ok=True)
@@ -79,39 +85,54 @@ class ObjectStorageAdapter:
         temp_path = spooled.path
         relative_path = self._relative_path_for(app, key)
         absolute_path = self.storage_root / relative_path
-        absolute_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # The Drive upload runs before the write transaction, so a slow upload
+        # never holds the SQLite write lock.
+        drive_file_id = None
+        if self.drive is not None:
+            try:
+                drive_file_id = self.drive.upload(temp_path, relative_path.name, content_type)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        else:
+            absolute_path.parent.mkdir(parents=True, exist_ok=True)
 
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
-                "SELECT relative_path FROM objects WHERE app = ? AND key = ?", (app, key)
+                "SELECT relative_path, drive_file_id FROM objects WHERE app = ? AND key = ?", (app, key)
             ).fetchone()
 
-            temp_path.replace(absolute_path)
+            if drive_file_id is None:
+                temp_path.replace(absolute_path)
 
             if existing is not None:
                 connection.execute(
                     "UPDATE objects SET relative_path = ?, size_bytes = ?, content_type = ?,"
-                    " content_hash = ?, updated_at = ? WHERE app = ? AND key = ?",
-                    (str(relative_path), size_bytes, content_type, checksum, now, app, key),
+                    " content_hash = ?, updated_at = ?, drive_file_id = ? WHERE app = ? AND key = ?",
+                    (str(relative_path), size_bytes, content_type, checksum, now, drive_file_id, app, key),
                 )
             else:
                 connection.execute(
                     "INSERT INTO objects (app, key, relative_path, size_bytes, content_type,"
-                    " content_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (app, key, str(relative_path), size_bytes, content_type, checksum, now, now),
+                    " content_hash, created_at, updated_at, drive_file_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (app, key, str(relative_path), size_bytes, content_type, checksum, now, now, drive_file_id),
                 )
             connection.commit()
         except Exception:
             connection.rollback()
             temp_path.unlink(missing_ok=True)
+            discard_drive_file(self.drive, drive_file_id)
             raise
         finally:
             connection.close()
 
-        if existing is not None and existing["relative_path"] != str(relative_path):
-            (self.storage_root / existing["relative_path"]).unlink(missing_ok=True)
+        if existing is not None:
+            if existing["drive_file_id"]:
+                discard_drive_file(self.drive, existing["drive_file_id"])
+            elif drive_file_id is not None or existing["relative_path"] != str(relative_path):
+                (self.storage_root / existing["relative_path"]).unlink(missing_ok=True)
 
         return ObjectItem(
             app=app,
@@ -137,15 +158,22 @@ class ObjectStorageAdapter:
     def get_object(self, app: str, key: str) -> Optional[ObjectItem]:
         return self.head_object(app, key)
 
-    def absolute_path_for_item(self, item: ObjectItem) -> Path:
-        return self.storage_root / item.relative_path
+    def open_object(self, item: ObjectItem) -> BlobContent:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT drive_file_id FROM objects WHERE app = ? AND key = ?", (item.app, item.key)
+            ).fetchone()
+        finally:
+            connection.close()
+        return open_blob(self.drive, self.storage_root, item.relative_path, row["drive_file_id"] if row else None)
 
     def delete_object(self, app: str, key: str) -> bool:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT relative_path FROM objects WHERE app = ? AND key = ?", (app, key)
+                "SELECT relative_path, drive_file_id FROM objects WHERE app = ? AND key = ?", (app, key)
             ).fetchone()
             if row is None:
                 connection.rollback()
@@ -158,7 +186,10 @@ class ObjectStorageAdapter:
         finally:
             connection.close()
 
-        (self.storage_root / row["relative_path"]).unlink(missing_ok=True)
+        if row["drive_file_id"]:
+            discard_drive_file(self.drive, row["drive_file_id"])
+        else:
+            (self.storage_root / row["relative_path"]).unlink(missing_ok=True)
         return True
 
     def delete_objects(self, app: str, keys: List[str]) -> List[str]:
@@ -168,7 +199,9 @@ class ObjectStorageAdapter:
         source = self.head_object(app, source_key)
         if source is None:
             return None
-        spooled = await self.spool(self._file_chunks(self.storage_root / source.relative_path))
+        content = self.open_object(source)
+        chunks = self._file_chunks(content) if isinstance(content, Path) else iterate_in_threadpool(content)
+        spooled = await self.spool(chunks)
         return self.put_object(app, dest_key, source.content_type, spooled)
 
     @staticmethod

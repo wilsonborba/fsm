@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+from typing import Tuple
+
 from fastapi import HTTPException, UploadFile, status
 
 from src.core.settings import Settings
 from src.core.utils.files import normalize_slug
-from src.dal.local.storage_adapter import LocalStorageAdapter
+from src.dal.local.storage_adapter import BlobContent, MediaStorageAdapter
+from src.dal.remote.google_drive import DriveError
 from src.domain.models.media_models import DeleteResponse, MediaItem, MediaListResponse, MediaUploadResponse, StatsResponse, AppStats
 
 
+def _storage_failed(exc: DriveError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"File storage failed: {exc}")
+
+
 class MediaService:
-    def __init__(self, storage_adapter: LocalStorageAdapter, settings: Settings):
+    def __init__(self, storage_adapter: MediaStorageAdapter, settings: Settings):
         self.storage_adapter = storage_adapter
         self.settings = settings
 
@@ -33,7 +40,18 @@ class MediaService:
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except DriveError as exc:
+            raise _storage_failed(exc) from exc
         return MediaUploadResponse(item=media_item)
+
+    def open_media(self, app_slug: str, media_key: str) -> Tuple[MediaItem, BlobContent]:
+        try:
+            opened = self.storage_adapter.open_item(normalize_slug(app_slug), media_key)
+        except DriveError as exc:
+            raise _storage_failed(exc) from exc
+        if opened is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found")
+        return opened
 
     def get_media_item(self, app_slug: str, media_key: str) -> MediaItem:
         normalized_app = normalize_slug(app_slug)
