@@ -5,11 +5,11 @@ from urllib.parse import unquote
 from xml.etree import ElementTree
 
 from fastapi import APIRouter, Request, Response, UploadFile
-from fastapi.responses import FileResponse
 
 from src.core.utils import s3_xml
 from src.core.utils.files import STREAM_BLOCK_BYTES
 from src.domain.services.s3_errors import S3ApiError
+from src.presentation.routes.content_response import content_response
 
 
 router = APIRouter()
@@ -120,11 +120,11 @@ async def get_object(bucket: str, key: str, request: Request) -> Response:
     app_slug = _authenticate(request, auth_service)
     app_slug = s3_service.require_bucket_matches_app(bucket, app_slug)
 
-    item = s3_service.get_object(app_slug, key)
-    absolute_path = request.app.state.object_storage_adapter.absolute_path_for_item(item)
-    return FileResponse(
-        absolute_path,
+    item, content = s3_service.open_object(app_slug, key)
+    return content_response(
+        content,
         media_type=item.content_type,
+        size_bytes=item.size_bytes,
         headers={
             "ETag": f'"{item.checksum_sha256}"',
             "Last-Modified": item.updated_at,
