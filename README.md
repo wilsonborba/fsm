@@ -167,6 +167,17 @@ sudo systemctl restart fsm-application
 journalctl -u fsm-application -f
 ```
 
+### Import a file under its existing key
+
+An application keeps FSM keys in its own records. To move a file from another FSM host, import it under the same key, so that every stored reference still finds it:
+
+```bash
+.venv/bin/python -m src.import_media --app annotations --album model-releases \
+  --key <32 hex characters> --file <path> --sha256 <expected sha256>
+```
+
+The import uses the normal storage path (Google Drive, deduplication and the index). It refuses a key of another form, a key that the application already has, and a file with another SHA-256.
+
 ## Uninstall
 
 ```bash
