@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-from typing import AsyncIterable, List
+from typing import AsyncIterable, List, Tuple
 
 from src.core.utils.files import normalize_object_key, normalize_slug
 from src.dal.local.object_storage_adapter import ObjectStorageAdapter
+from src.dal.local.storage_adapter import BlobContent
+from src.dal.remote.google_drive import DriveError
 from src.domain.models.object_models import ObjectItem
 from src.domain.services.s3_errors import S3ApiError
+
+
+def _storage_failed(exc: DriveError) -> S3ApiError:
+    return S3ApiError(503, "ServiceUnavailable", f"File storage failed: {exc}")
 
 
 class S3Service:
@@ -24,9 +30,12 @@ class S3Service:
             spooled = await self.storage_adapter.spool(chunks)
         except ValueError as exc:
             raise S3ApiError(400, "EntityTooLarge", str(exc)) from exc
-        return self.storage_adapter.put_object(
-            app, normalized_key, content_type or "application/octet-stream", spooled
-        )
+        try:
+            return self.storage_adapter.put_object(
+                app, normalized_key, content_type or "application/octet-stream", spooled
+            )
+        except DriveError as exc:
+            raise _storage_failed(exc) from exc
 
     def head_object(self, app: str, key: str) -> ObjectItem:
         item = self.storage_adapter.head_object(app, normalize_object_key(key))
@@ -36,6 +45,13 @@ class S3Service:
 
     def get_object(self, app: str, key: str) -> ObjectItem:
         return self.head_object(app, key)
+
+    def open_object(self, app: str, key: str) -> Tuple[ObjectItem, BlobContent]:
+        item = self.head_object(app, key)
+        try:
+            return item, self.storage_adapter.open_object(item)
+        except DriveError as exc:
+            raise _storage_failed(exc) from exc
 
     def delete_objects(self, app: str, keys: List[str]) -> List[str]:
         normalized_keys = [normalize_object_key(key) for key in keys]
@@ -48,6 +64,8 @@ class S3Service:
             )
         except ValueError as exc:
             raise S3ApiError(400, "EntityTooLarge", str(exc)) from exc
+        except DriveError as exc:
+            raise _storage_failed(exc) from exc
         if item is None:
             raise S3ApiError(404, "NoSuchKey", "Source object not found")
         return item
