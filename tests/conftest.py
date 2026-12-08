@@ -16,6 +16,7 @@ from src.app import create_app
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("FSM_STORAGE_BACKEND", "local")
     monkeypatch.setenv("FSM_STORAGE_ROOT", str(tmp_path / "storage"))
     monkeypatch.setenv("FSM_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("FSM_RUNTIME_ROOT", str(tmp_path / "runtime"))
