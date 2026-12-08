@@ -16,6 +16,7 @@ from fastapi import UploadFile
 from src.core.settings import Settings
 from src.core.utils.files import normalize_slug
 from src.dal.local.db import connect, initialize_schema
+from src.dal.remote.drive_layout import DriveLocation, media_location
 from src.dal.remote.google_drive import DriveError, GoogleDriveClient
 from src.domain.models.media_models import MediaItem
 
@@ -57,6 +58,10 @@ def discard_drive_file(drive: Optional[GoogleDriveClient], drive_file_id: Option
         logger.warning("Unused Google Drive file was not deleted: %s", exc)
 
 
+# The item whose folder holds a shared Drive file: the oldest item of the blob.
+_OWNER_ORDER = " ORDER BY media_items.created_at ASC, media_items.app ASC, media_items.key ASC"
+
+
 class MediaStorageAdapter:
     """Media index in SQLite. The bytes are in Google Drive when ``drive`` is
     set, otherwise under ``storage_root``."""
@@ -96,8 +101,8 @@ class MediaStorageAdapter:
 
     _MEDIA_ITEM_SELECT = (
         "SELECT media_items.key, media_items.app, media_items.album, media_items.filename,"
-        " media_items.created_at, blobs.content_type, blobs.size_bytes, blobs.relative_path,"
-        " blobs.content_hash, blobs.drive_file_id"
+        " media_items.created_at, media_items.blob_id, blobs.content_type, blobs.size_bytes,"
+        " blobs.relative_path, blobs.content_hash, blobs.drive_file_id"
         " FROM media_items JOIN blobs ON blobs.blob_id = media_items.blob_id"
     )
 
@@ -195,7 +200,36 @@ class MediaStorageAdapter:
         return row is not None
 
     def _upload_to_drive(self, upload: "_PendingBlob") -> str:
-        return self.drive.upload(upload.temp_path, Path(upload.relative_path).name, upload.content_type)
+        location = media_location(
+            upload.app, upload.album, upload.key, Path(upload.relative_path).suffix, upload.content_hash
+        )
+        return self.drive.upload(upload.temp_path, location, upload.content_type)
+
+    @staticmethod
+    def _owner_location(connection, blob_id: str) -> Optional[DriveLocation]:
+        row = connection.execute(
+            "SELECT media_items.app, media_items.album, media_items.key, blobs.relative_path,"
+            " blobs.content_hash FROM media_items JOIN blobs ON blobs.blob_id = media_items.blob_id"
+            f" WHERE media_items.blob_id = ?{_OWNER_ORDER} LIMIT 1",
+            (blob_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return media_location(
+            row["app"], row["album"], row["key"], Path(row["relative_path"]).suffix, row["content_hash"]
+        )
+
+    def drive_locations(self) -> List[Tuple[str, DriveLocation]]:
+        """The Drive file ID and the layout location of every Drive blob."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT blob_id, drive_file_id FROM blobs WHERE drive_file_id IS NOT NULL ORDER BY blob_id"
+            ).fetchall()
+            pairs = [(row["drive_file_id"], self._owner_location(connection, row["blob_id"])) for row in rows]
+        finally:
+            connection.close()
+        return [(file_id, location) for file_id, location in pairs if location is not None]
 
     def _index_upload(self, upload: "_PendingBlob", drive_file_id: Optional[str]) -> Optional[MediaItem]:
         """Writes the index rows. Returns None only when Drive is the backend,
@@ -324,23 +358,32 @@ class MediaStorageAdapter:
                 return None
 
             media_item = self._media_item_from_row(row)
+            blob_id = row["blob_id"]
+            owner_before = self._owner_location(connection, blob_id)
             connection.execute(
                 "DELETE FROM media_items WHERE app = ? AND key = ?",
                 (normalized_app, media_key),
             )
             blob_row = connection.execute(
-                "UPDATE blobs SET refcount = refcount - 1 WHERE relative_path = ?"
+                "UPDATE blobs SET refcount = refcount - 1 WHERE blob_id = ?"
                 " RETURNING blob_id, refcount, drive_file_id",
-                (media_item.relative_path,),
+                (blob_id,),
             ).fetchone()
 
             absolute_path = None
             drive_file_id = None
+            # A shared Drive file in the folder of the deleted item moves to
+            # the folder of the next oldest item.
+            moved_file = None
             if blob_row is not None and blob_row["refcount"] <= 0:
                 connection.execute("DELETE FROM blobs WHERE blob_id = ?", (blob_row["blob_id"],))
                 drive_file_id = blob_row["drive_file_id"]
                 if not drive_file_id:
                     absolute_path = self.storage_root / media_item.relative_path
+            elif blob_row is not None and blob_row["drive_file_id"]:
+                owner_after = self._owner_location(connection, blob_id)
+                if owner_after is not None and owner_after != owner_before:
+                    moved_file = (blob_row["drive_file_id"], owner_after)
 
             connection.commit()
         except Exception:
@@ -353,6 +396,13 @@ class MediaStorageAdapter:
             absolute_path.unlink(missing_ok=True)
             self._cleanup_empty_directories(absolute_path.parent)
         discard_drive_file(self.drive, drive_file_id)
+        if moved_file is not None and self.drive is not None:
+            try:
+                self.drive.place(*moved_file)
+            except DriveError as exc:
+                # The index is correct; only the Drive folder is old. The
+                # drive_layout command puts the file in place later.
+                logger.warning("Shared Google Drive file was not moved: %s", exc)
         return media_item
 
     def compute_stats(self) -> Tuple[int, int, Optional[MediaItem], Dict[str, Dict[str, int]]]:
