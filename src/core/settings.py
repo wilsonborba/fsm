@@ -26,6 +26,7 @@ class GoogleDriveSettings:
 
 
 STORAGE_BACKENDS = ("local", "gdrive")
+RESERVED_APP = "s3"
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,9 @@ def _load_app_keys(raw_value: str) -> Dict[str, str]:
         normalized_key = api_key.strip()
         if not normalized_slug or not normalized_key:
             raise ValueError("FSM_APP_KEYS cannot contain empty app slugs or keys")
+        if normalized_slug == RESERVED_APP:
+            # The Drive folder "s3" holds the S3 buckets (fsm#13).
+            raise ValueError(f"FSM_APP_KEYS cannot use the reserved app slug {RESERVED_APP}")
         app_keys[normalized_slug] = normalized_key
     return app_keys
 

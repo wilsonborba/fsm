@@ -6,7 +6,7 @@ still finds it. The import uses the normal storage path: the Drive upload when
 Drive is the backend, deduplication and the index.
 
 Usage:
-    python -m src.import_media --app APP --album ALBUM --key KEY --file PATH
+    python -m src.presentation.cli.import_media --app APP --album ALBUM --key KEY --file PATH
         [--filename NAME] [--content-type TYPE] [--sha256 HEX]
 
 The output names the key, the size and the SHA-256. It never shows a secret.
