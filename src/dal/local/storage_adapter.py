@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import mimetypes
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import UploadFile
@@ -13,15 +15,48 @@ from fastapi import UploadFile
 from src.core.settings import Settings
 from src.core.utils.files import normalize_slug
 from src.dal.local.db import connect, initialize_schema
+from src.dal.remote.google_drive import DriveError, GoogleDriveClient
 from src.domain.models.media_models import MediaItem
 
+logger = logging.getLogger(__name__)
 
-class LocalStorageAdapter:
-    def __init__(self, settings: Settings):
+# A local file path, or the bytes of a Google Drive file.
+BlobContent = Union[Path, Iterator[bytes]]
+
+
+def open_blob(
+    drive: Optional[GoogleDriveClient], storage_root: Path, relative_path: str, drive_file_id: Optional[str]
+) -> BlobContent:
+    """The content of one stored blob: from Drive when the index has its Drive
+    file ID, otherwise from the local storage root."""
+    if drive_file_id:
+        if drive is None:
+            raise DriveError("This file is in Google Drive, but the Drive backend is not configured")
+        return drive.open_download(drive_file_id)
+    return storage_root / relative_path
+
+
+def discard_drive_file(drive: Optional[GoogleDriveClient], drive_file_id: Optional[str]) -> None:
+    """Removes a Drive file that the index does not use. A failure leaves an
+    unused file in the FSM folder; it never changes the result of the request."""
+    if drive is None or not drive_file_id:
+        return
+    try:
+        drive.delete(drive_file_id)
+    except DriveError as exc:
+        logger.warning("Unused Google Drive file was not deleted: %s", exc)
+
+
+class MediaStorageAdapter:
+    """Media index in SQLite. The bytes are in Google Drive when ``drive`` is
+    set, otherwise under ``storage_root``."""
+
+    def __init__(self, settings: Settings, drive: Optional[GoogleDriveClient] = None):
         self.settings = settings
         self.storage_root = settings.storage_root
         self.data_root = settings.data_root
         self.db_path = self.data_root / "fsm.db"
+        self.drive = drive
 
     def ensure_runtime_directories(self) -> None:
         self.storage_root.mkdir(parents=True, exist_ok=True)
@@ -52,7 +87,7 @@ class LocalStorageAdapter:
     _MEDIA_ITEM_SELECT = (
         "SELECT media_items.key, media_items.app, media_items.album, media_items.filename,"
         " media_items.created_at, blobs.content_type, blobs.size_bytes, blobs.relative_path,"
-        " blobs.content_hash"
+        " blobs.content_hash, blobs.drive_file_id"
         " FROM media_items JOIN blobs ON blobs.blob_id = media_items.blob_id"
     )
 
@@ -97,66 +132,141 @@ class LocalStorageAdapter:
                 destination.write(chunk)
 
         content_hash = sha256.hexdigest()
+        # A forced copy gets its own physical identity (content hash plus a
+        # unique suffix) so it never shares refcount/lifecycle with an
+        # existing blob of identical content, per explicit "force duplicate".
+        blob_id = f"{content_hash}-{media_key}" if force_duplicate else content_hash
+        relative_path = str(self._blob_relative_path(blob_id, suffix))
+        upload = _PendingBlob(
+            app=normalized_app,
+            key=media_key,
+            album=normalized_album,
+            filename=original_filename,
+            blob_id=blob_id,
+            relative_path=relative_path,
+            content_hash=content_hash,
+            content_type=content_type,
+            size_bytes=total_size,
+            created_at=now.isoformat(),
+            force_duplicate=force_duplicate,
+            temp_path=temp_path,
+        )
+        try:
+            # The Drive upload runs before the write transaction, so a slow
+            # upload never holds the SQLite write lock. Content that the index
+            # already has is not uploaded again.
+            drive_file_id = None
+            if self.drive is not None and (force_duplicate or not self._has_blob(content_hash)):
+                drive_file_id = self._upload_to_drive(upload)
+            item = self._index_upload(upload, drive_file_id)
+            if item is None:
+                # The identical blob was deleted after the check above.
+                item = self._index_upload(upload, self._upload_to_drive(upload))
+        finally:
+            temp_path.unlink(missing_ok=True)
+        return item
 
+    def _has_blob(self, content_hash: str) -> bool:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT 1 FROM blobs WHERE content_hash = ? LIMIT 1", (content_hash,)
+            ).fetchone()
+        finally:
+            connection.close()
+        return row is not None
+
+    def _upload_to_drive(self, upload: "_PendingBlob") -> str:
+        return self.drive.upload(upload.temp_path, Path(upload.relative_path).name, upload.content_type)
+
+    def _index_upload(self, upload: "_PendingBlob", drive_file_id: Optional[str]) -> Optional[MediaItem]:
+        """Writes the index rows. Returns None only when Drive is the backend,
+        no identical blob exists any more and this upload has no Drive file."""
+        unused_drive_file = None
+        blob_id = upload.blob_id
+        relative_path = upload.relative_path
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
 
             existing_blob = None
-            if not force_duplicate:
+            if not upload.force_duplicate:
                 existing_blob = connection.execute(
                     "SELECT blob_id, relative_path FROM blobs WHERE content_hash = ?"
                     " ORDER BY created_at ASC LIMIT 1",
-                    (content_hash,),
+                    (upload.content_hash,),
                 ).fetchone()
 
             if existing_blob is not None:
                 blob_id = existing_blob["blob_id"]
                 relative_path = existing_blob["relative_path"]
-                temp_path.unlink(missing_ok=True)
+                # A concurrent identical upload stored the blob first.
+                unused_drive_file = drive_file_id
                 connection.execute(
                     "UPDATE blobs SET refcount = refcount + 1 WHERE blob_id = ?",
                     (blob_id,),
                 )
             else:
-                # A forced copy gets its own physical identity (content hash plus a
-                # unique suffix) so it never shares refcount/lifecycle with an
-                # existing blob of identical content, per explicit "force duplicate".
-                blob_id = f"{content_hash}-{media_key}" if force_duplicate else content_hash
-                relative_path = str(self._blob_relative_path(blob_id, suffix))
-                absolute_path = self.storage_root / relative_path
-                absolute_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path.replace(absolute_path)
+                if self.drive is None:
+                    absolute_path = self.storage_root / relative_path
+                    absolute_path.parent.mkdir(parents=True, exist_ok=True)
+                    upload.temp_path.replace(absolute_path)
+                elif drive_file_id is None:
+                    connection.rollback()
+                    return None
                 connection.execute(
                     "INSERT INTO blobs (blob_id, content_hash, relative_path, size_bytes,"
-                    " content_type, refcount, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                    (blob_id, content_hash, relative_path, total_size, content_type, now.isoformat()),
+                    " content_type, refcount, created_at, drive_file_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                    (
+                        blob_id,
+                        upload.content_hash,
+                        relative_path,
+                        upload.size_bytes,
+                        upload.content_type,
+                        upload.created_at,
+                        drive_file_id,
+                    ),
                 )
 
             connection.execute(
                 "INSERT INTO media_items (app, key, album, filename, blob_id, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (normalized_app, media_key, normalized_album, original_filename, blob_id, now.isoformat()),
+                (upload.app, upload.key, upload.album, upload.filename, blob_id, upload.created_at),
             )
             connection.commit()
         except Exception:
             connection.rollback()
-            temp_path.unlink(missing_ok=True)
+            discard_drive_file(self.drive, drive_file_id)
             raise
         finally:
             connection.close()
 
+        discard_drive_file(self.drive, unused_drive_file)
         return MediaItem(
-            key=media_key,
-            app=normalized_app,
-            album=normalized_album,
-            filename=original_filename,
-            content_type=content_type,
-            size_bytes=total_size,
+            key=upload.key,
+            app=upload.app,
+            album=upload.album,
+            filename=upload.filename,
+            content_type=upload.content_type,
+            size_bytes=upload.size_bytes,
             relative_path=relative_path,
-            checksum_sha256=content_hash,
-            created_at=now.isoformat(),
+            checksum_sha256=upload.content_hash,
+            created_at=upload.created_at,
         )
+
+    def open_item(self, app_slug: str, media_key: str) -> Optional[Tuple[MediaItem, BlobContent]]:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                f"{self._MEDIA_ITEM_SELECT} WHERE media_items.app = ? AND media_items.key = ?",
+                (normalize_slug(app_slug), media_key),
+            ).fetchone()
+        finally:
+            connection.close()
+        if row is None:
+            return None
+        item = self._media_item_from_row(row)
+        return item, open_blob(self.drive, self.storage_root, item.relative_path, row["drive_file_id"])
 
     def get_item(self, app_slug: str, media_key: str) -> Optional[MediaItem]:
         connection = self._connect()
@@ -201,14 +311,18 @@ class LocalStorageAdapter:
                 (normalized_app, media_key),
             )
             blob_row = connection.execute(
-                "UPDATE blobs SET refcount = refcount - 1 WHERE relative_path = ? RETURNING blob_id, refcount",
+                "UPDATE blobs SET refcount = refcount - 1 WHERE relative_path = ?"
+                " RETURNING blob_id, refcount, drive_file_id",
                 (media_item.relative_path,),
             ).fetchone()
 
             absolute_path = None
+            drive_file_id = None
             if blob_row is not None and blob_row["refcount"] <= 0:
                 connection.execute("DELETE FROM blobs WHERE blob_id = ?", (blob_row["blob_id"],))
-                absolute_path = self.storage_root / media_item.relative_path
+                drive_file_id = blob_row["drive_file_id"]
+                if not drive_file_id:
+                    absolute_path = self.storage_root / media_item.relative_path
 
             connection.commit()
         except Exception:
@@ -220,10 +334,8 @@ class LocalStorageAdapter:
         if absolute_path is not None:
             absolute_path.unlink(missing_ok=True)
             self._cleanup_empty_directories(absolute_path.parent)
+        discard_drive_file(self.drive, drive_file_id)
         return media_item
-
-    def absolute_path_for_item(self, media_item: MediaItem) -> Path:
-        return self.storage_root / media_item.relative_path
 
     def compute_stats(self) -> Tuple[int, int, Optional[MediaItem], Dict[str, Dict[str, int]]]:
         connection = self._connect()
@@ -258,3 +370,21 @@ class LocalStorageAdapter:
             except OSError:
                 break
             current_path = current_path.parent
+
+
+@dataclass(frozen=True)
+class _PendingBlob:
+    """One upload between the temporary file and the index rows."""
+
+    app: str
+    key: str
+    album: str
+    filename: str
+    blob_id: str
+    relative_path: str
+    content_hash: str
+    content_type: str
+    size_bytes: int
+    created_at: str
+    force_duplicate: bool
+    temp_path: Path

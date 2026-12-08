@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS blobs (
     size_bytes INTEGER NOT NULL,
     content_type TEXT NOT NULL,
     refcount INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    drive_file_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_blobs_content_hash ON blobs (content_hash);
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS objects (
     content_hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    drive_file_id TEXT,
     PRIMARY KEY (app, key)
 );
 """
@@ -54,10 +56,22 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return connection
 
 
+# Columns added after the first release. A NULL drive_file_id means that the
+# bytes are on local disk at relative_path.
+_ADDED_COLUMNS = (
+    ("blobs", "drive_file_id", "TEXT"),
+    ("objects", "drive_file_id", "TEXT"),
+)
+
+
 def initialize_schema(db_path: Path) -> None:
     connection = connect(db_path)
     try:
         connection.executescript(SCHEMA)
+        for table, column, declaration in _ADDED_COLUMNS:
+            existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         connection.commit()
     finally:
         connection.close()
