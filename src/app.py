@@ -12,6 +12,7 @@ from src.core.utils import s3_xml
 from src.dal.local.object_storage_adapter import ObjectStorageAdapter
 from src.dal.local.storage_adapter import MediaStorageAdapter
 from src.dal.remote.google_drive import GoogleDriveClient
+from src.dal.remote.index_backup import IndexBackup
 from src.domain.services.auth_service import AuthService
 from src.domain.services.media_service import MediaService
 from src.domain.services.s3_auth_service import S3AuthService
@@ -47,6 +48,12 @@ def create_app(drive_http: Optional[httpx.Client] = None) -> FastAPI:
     app.state.object_storage_adapter = object_storage_adapter
     app.state.s3_auth_service = s3_auth_service
     app.state.s3_service = s3_service
+    app.state.index_backup = None
+    if drive is not None:
+        index_backup = IndexBackup(storage_adapter.db_path, settings.storage_root / "tmp", drive)
+        app.state.index_backup = index_backup
+        app.add_event_handler("startup", index_backup.start)
+        app.add_event_handler("shutdown", index_backup.stop)
 
     @app.exception_handler(S3ApiError)
     async def s3_api_error_handler(request: Request, exc: S3ApiError) -> Response:
