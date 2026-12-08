@@ -6,87 +6,16 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from src.app import create_app
+from tests.fake_drive import FakeDrive
 
 AUTH = {"Authorization": "Bearer secret-key"}
-
-
-class FakeDrive:
-    def __init__(self) -> None:
-        self.files: dict[str, bytes] = {}
-        self.names: dict[str, str] = {}
-        self.parents: dict[str, list] = {}
-        self.folders: dict[str, str] = {}
-        self.sessions: dict[str, dict] = {}
-        self.token_requests = 0
-        self.fail_uploads = False
-        self.fail_downloads = False
-        self.unauthorized_once = False
-        self.counter = 0
-
-    def _id(self, prefix: str) -> str:
-        self.counter += 1
-        return f"{prefix}-{self.counter}"
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        url = urlparse(str(request.url))
-        query = parse_qs(url.query)
-        if url.netloc == "oauth2.googleapis.com":
-            form = parse_qs(request.content.decode())
-            assert form["grant_type"] == ["refresh_token"]
-            assert form["refresh_token"] == ["refresh-token"]
-            self.token_requests += 1
-            return httpx.Response(200, json={"access_token": f"token-{self.token_requests}", "expires_in": 3600})
-        if "upload_id" not in query:
-            if self.unauthorized_once:
-                self.unauthorized_once = False
-                return httpx.Response(401, json={})
-            assert request.headers["authorization"].startswith("Bearer token-")
-        if url.path == "/drive/v3/files" and request.method == "GET":
-            name = query["q"][0].split("'")[1]
-            found = [{"id": folder_id} for folder_id, folder in self.folders.items() if folder == name]
-            return httpx.Response(200, json={"files": found[:1]})
-        if url.path == "/drive/v3/files" and request.method == "POST":
-            body = json.loads(request.content)
-            folder_id = self._id("folder")
-            self.folders[folder_id] = body["name"]
-            return httpx.Response(200, json={"id": folder_id})
-        if url.path == "/upload/drive/v3/files" and request.method == "POST" and "upload_id" not in query:
-            body = json.loads(request.content)
-            session = self._id("session")
-            self.sessions[session] = body
-            return httpx.Response(
-                200, headers={"Location": f"https://www.googleapis.com/upload/drive/v3/files?upload_id={session}"}
-            )
-        if url.path == "/upload/drive/v3/files" and request.method == "PUT":
-            if self.fail_uploads:
-                return httpx.Response(500, json={})
-            metadata = self.sessions.pop(query["upload_id"][0])
-            file_id = self._id("file")
-            content = request.read()
-            assert int(request.headers["content-length"]) == len(content)
-            self.files[file_id] = content
-            self.names[file_id] = metadata["name"]
-            self.parents[file_id] = metadata["parents"]
-            return httpx.Response(200, json={"id": file_id})
-        if url.path.startswith("/drive/v3/files/") and request.method == "GET":
-            file_id = url.path.rsplit("/", 1)[1]
-            if self.fail_downloads:
-                return httpx.Response(500, json={})
-            if file_id not in self.files:
-                return httpx.Response(404, json={})
-            assert query["alt"] == ["media"]
-            return httpx.Response(200, content=self.files[file_id])
-        if url.path.startswith("/drive/v3/files/") and request.method == "DELETE":
-            file_id = url.path.rsplit("/", 1)[1]
-            return httpx.Response(204 if self.files.pop(file_id, None) is not None else 404)
-        raise AssertionError(f"unexpected Drive request {request.method} {request.url}")
+OTHER = {"Authorization": "Bearer other-key"}
 
 
 @pytest.fixture()
@@ -99,9 +28,10 @@ def drive_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FSM_STORAGE_ROOT", str(tmp_path / "storage"))
     monkeypatch.setenv("FSM_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("FSM_RUNTIME_ROOT", str(tmp_path / "runtime"))
-    monkeypatch.setenv("FSM_APP_KEYS", json.dumps({"default": "secret-key"}))
+    monkeypatch.setenv("FSM_APP_KEYS", json.dumps({"default": "secret-key", "other": "other-key"}))
     drive = FakeDrive()
     app = create_app(drive_http=httpx.Client(transport=httpx.MockTransport(drive.handler)))
+    app.state.storage_adapter.drive._sleep = drive.sleeps.append
     return TestClient(app), drive, app, tmp_path
 
 
@@ -110,11 +40,11 @@ def _local_files(tmp_path: Path) -> list:
     return sorted(path for path in storage.rglob("*") if path.is_file()) if storage.exists() else []
 
 
-def _upload(client, content: bytes, name: str = "photo.png", force: bool = False):
+def _upload(client, content: bytes, name: str = "photo.png", force: bool = False, app: str = "default", album: str = "Album"):
     return client.post(
-        "/default/media",
-        headers=AUTH,
-        data={"album": "Album", "force": "true" if force else "false"},
+        f"/{app}/media",
+        headers=AUTH if app == "default" else OTHER,
+        data={"album": album, "force": "true" if force else "false"},
         files={"file": (name, content, "image/png")},
     )
 
@@ -129,9 +59,14 @@ def test_drive_is_the_default_backend_and_keeps_no_file_on_disk(drive_setup):
     item = first.json()["item"]
     assert list(drive.files.values()) == [b"image-bytes"]
     (file_id,) = drive.files
-    assert drive.names[file_id] == Path(item["relative_path"]).name
-    assert drive.parents[file_id] == [next(iter(drive.folders))]
-    assert list(drive.folders.values()) == ["fsm-test"]
+    # fsm#13: <root>/<app>/<album>/<key><ext>, with the owner as properties.
+    assert drive.path(file_id) == f"fsm-test/default/album/{item['key']}.png"
+    assert drive.properties[file_id] == {
+        "fsm_sha256": item["checksum_sha256"],
+        "fsm_app": "default",
+        "fsm_album": "album",
+        "fsm_key": item["key"],
+    }
     assert _local_files(tmp_path) == []
 
     download = client.get(f"/default/media/{item['key']}", headers=AUTH)
