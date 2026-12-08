@@ -65,6 +65,33 @@ FSM_APP_KEYS={"default":"replace-me"}
 
 Main non-secret defaults live in `src/core/settings.py`.
 
+### Google Drive storage
+
+FSM can keep every file in Google Drive. The API does not change for the
+consumer apps. Set these values in `.env`:
+
+```env
+FSM_GDRIVE_CLIENT_ID=...
+FSM_GDRIVE_CLIENT_SECRET=...
+FSM_GDRIVE_REFRESH_TOKEN=...
+# Optional: Drive folder for the files (default fsm).
+FSM_GDRIVE_FOLDER=fsm
+# Optional: local or gdrive. The default is gdrive when the three
+# credentials are set, and local otherwise.
+FSM_STORAGE_BACKEND=gdrive
+```
+
+- The OAuth scope is `https://www.googleapis.com/auth/drive.file`. FSM sees
+  only the files that it creates, in the folder `FSM_GDRIVE_FOLDER`.
+- The media routes and the S3 routes write, read and delete the file bytes in
+  Drive. The SQLite index (`fsm.db`) stays local and keeps the Drive file ID of
+  each file.
+- An upload is written to a temporary file while the request arrives, and that
+  file is deleted after the Drive upload. No file content stays on local disk.
+- A Drive failure is an explicit error: HTTP 502 on the media routes and 503
+  `ServiceUnavailable` on the S3 routes.
+- FSM never logs request URLs or credentials.
+
 ## API
 
 Authentication uses `Authorization: Bearer <api-key>`.

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -15,6 +15,17 @@ from src.core.utils.files import normalize_slug
 class S3Credential:
     secret_access_key: str
     app: str
+
+
+@dataclass(frozen=True)
+class GoogleDriveSettings:
+    client_id: str = field(repr=False)
+    client_secret: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    folder_name: str = "fsm"
+
+
+STORAGE_BACKENDS = ("local", "gdrive")
 
 
 @dataclass(frozen=True)
@@ -33,6 +44,9 @@ class Settings:
     s3_credentials: Dict[str, S3Credential]
     s3_region: str
     s3_max_expires_seconds: int
+    # "gdrive" keeps every file in Google Drive; the SQLite index stays local.
+    storage_backend: str = "local"
+    gdrive: Optional[GoogleDriveSettings] = None
 
 
 def _load_app_keys(raw_value: str) -> Dict[str, str]:
@@ -80,6 +94,27 @@ def _load_s3_credentials(raw_value: str) -> Dict[str, S3Credential]:
     return credentials
 
 
+def _load_storage() -> Tuple[str, Optional[GoogleDriveSettings]]:
+    """Google Drive is the default backend when its three credentials are set."""
+    values = [
+        os.getenv(name, "").strip()
+        for name in ("FSM_GDRIVE_CLIENT_ID", "FSM_GDRIVE_CLIENT_SECRET", "FSM_GDRIVE_REFRESH_TOKEN")
+    ]
+    configured = all(values)
+    backend = os.getenv("FSM_STORAGE_BACKEND", "gdrive" if configured else "local").strip().lower()
+    if backend not in STORAGE_BACKENDS:
+        raise ValueError("FSM_STORAGE_BACKEND must be local or gdrive")
+    if backend == "local":
+        return backend, None
+    if not configured:
+        raise ValueError(
+            "FSM_STORAGE_BACKEND=gdrive needs FSM_GDRIVE_CLIENT_ID, "
+            "FSM_GDRIVE_CLIENT_SECRET and FSM_GDRIVE_REFRESH_TOKEN"
+        )
+    folder_name = normalize_slug(os.getenv("FSM_GDRIVE_FOLDER", "fsm"))
+    return backend, GoogleDriveSettings(*values, folder_name=folder_name)
+
+
 def load_settings() -> Settings:
     root_dir = Path(__file__).resolve().parents[2]
     load_dotenv(root_dir / ".env")
@@ -88,6 +123,7 @@ def load_settings() -> Settings:
     data_root = Path(os.getenv("FSM_DATA_ROOT", root_dir / "src" / "dal" / "var")).expanduser()
     runtime_root = Path(os.getenv("FSM_RUNTIME_ROOT", root_dir / "runtime")).expanduser()
     allowed_mime_types_raw = os.getenv("FSM_ALLOWED_MIME_TYPES", "")
+    storage_backend, gdrive = _load_storage()
 
     return Settings(
         project_name="FSM",
@@ -108,5 +144,7 @@ def load_settings() -> Settings:
         s3_credentials=_load_s3_credentials(os.getenv("FSM_S3_CREDENTIALS", "{}")),
         s3_region=os.getenv("FSM_S3_REGION", "us-east-1"),
         s3_max_expires_seconds=int(os.getenv("FSM_S3_MAX_EXPIRES_SECONDS", str(7 * 24 * 3600))),
+        storage_backend=storage_backend,
+        gdrive=gdrive,
     )
 
