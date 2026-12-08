@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import AsyncIterable, AsyncIterator, List, Optional
+from typing import AsyncIterable, AsyncIterator, List, Optional, Tuple
 from uuid import uuid4
 
 from starlette.concurrency import iterate_in_threadpool
@@ -13,6 +13,7 @@ from src.core.settings import Settings
 from src.core.utils.files import STREAM_BLOCK_BYTES
 from src.dal.local.db import connect
 from src.dal.local.storage_adapter import BlobContent, discard_drive_file, open_blob
+from src.dal.remote.drive_layout import DriveLocation, object_location
 from src.dal.remote.google_drive import GoogleDriveClient
 from src.domain.models.object_models import ObjectItem, SpooledObject
 
@@ -91,7 +92,7 @@ class ObjectStorageAdapter:
         drive_file_id = None
         if self.drive is not None:
             try:
-                drive_file_id = self.drive.upload(temp_path, relative_path.name, content_type)
+                drive_file_id = self.drive.upload(temp_path, object_location(app, key, checksum), content_type)
             finally:
                 temp_path.unlink(missing_ok=True)
         else:
@@ -191,6 +192,20 @@ class ObjectStorageAdapter:
         else:
             (self.storage_root / row["relative_path"]).unlink(missing_ok=True)
         return True
+
+    def drive_locations(self) -> List[Tuple[str, DriveLocation]]:
+        """The Drive file ID and the layout location of every Drive object."""
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                "SELECT app, key, content_hash, drive_file_id FROM objects"
+                " WHERE drive_file_id IS NOT NULL ORDER BY app, key"
+            ).fetchall()
+        finally:
+            connection.close()
+        return [
+            (row["drive_file_id"], object_location(row["app"], row["key"], row["content_hash"])) for row in rows
+        ]
 
     def delete_objects(self, app: str, keys: List[str]) -> List[str]:
         return [key for key in keys if self.delete_object(app, key)]
