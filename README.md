@@ -92,6 +92,21 @@ FSM_STORAGE_BACKEND=gdrive
   `ServiceUnavailable` on the S3 routes.
 - FSM never logs request URLs or credentials.
 
+## Application ownership
+
+Give each file-owning application a distinct FSM namespace and server-side credential. The owning backend keeps the opaque FSM key with its application record. Clients use the owning application's route through the gateway for public and authenticated downloads. A consuming app can use that route without receiving the owner's FSM key or credential.
+
+| Namespace | Owner and contents |
+| --- | --- |
+| `domain_api` | Asodya project covers, diagrams and documents, grouped in `project-<slug>` albums. |
+| `wilson_borba_api` | Wilson Borba portfolio media, documents, diagrams and portfolio certificate PDFs. |
+| `certifications`, `annotations`, `hippocampus`, `cortex` | Files managed by each respective backend. |
+| `support` | Support attachments. The existing Support handler uses its dedicated credential and a `user-<id>` album derived from the authenticated user. |
+| `api_for_apps` | Files owned directly by the gateway. |
+| `plane` | Plane's S3-compatible objects and app-scoped SigV4 credential. |
+
+An album groups files within one application. The backend enforces user, ticket or workspace permissions. Bundle static UI assets with the frontend when appropriate. Store editable or downloadable assets with the backend that owns the underlying record.
+
 ## API
 
 Authentication uses `Authorization: Bearer <api-key>`.
