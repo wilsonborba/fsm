@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.0 - 2026-12-08
+
+### Features
+
+- Keep each Drive file in a folder per app and album (`<app>/<album>/<key><ext>`), and S3 objects in `s3/<bucket>/<key path>`. Each file has the app properties `fsm_sha256`, `fsm_app`, `fsm_album` and `fsm_key` (S3: `fsm_bucket` and `fsm_key`).
+- Keep one Drive file for identical media bytes. The file is in the folder of the oldest item that uses it, and moves to the next oldest item when that item is deleted.
+- Save a copy of the SQLite index in `_index/fsm.db` after changes (checked once a minute) and when the service stops.
+- Upload to Drive in 8 MiB chunks. After a failed or stalled chunk, continue from the first byte that Drive does not have.
+- Add `python -m src.presentation.cli.drive_layout` to move the files of earlier versions into the layout. It changes no index row and deletes nothing.
+
+### Changes
+
+- The import command is now `python -m src.presentation.cli.import_media`.
+- The app slug `s3` is reserved for the Drive folder of the S3 buckets.
+
 ## v0.4.1 - 2026-12-08
 
 ### Features

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src import import_media
+from src.presentation.cli import import_media
 from src.dal.local.storage_adapter import MediaKeyError
 
 from tests.test_gdrive_storage import drive_setup  # noqa: F401  (fixture)
