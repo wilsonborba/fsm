@@ -22,6 +22,7 @@ src/
 ├── domain/models/
 ├── domain/services/
 ├── presentation/routes/
+├── presentation/cli/   # import_media, drive_layout
 ├── app.py
 └── main.py
 tests/
@@ -83,6 +84,26 @@ FSM_STORAGE_BACKEND=gdrive
 
 - The OAuth scope is `https://www.googleapis.com/auth/drive.file`. FSM sees
   only the files that it creates, in the folder `FSM_GDRIVE_FOLDER`.
+- Folder layout under `FSM_GDRIVE_FOLDER` (in the top level of My Drive):
+
+  ```text
+  <app>/<album>/<key><ext>   media
+  s3/<bucket>/<key path>     S3 objects (the app slug s3 is reserved)
+  _index/fsm.db              copy of the SQLite index
+  ```
+
+  Each file also has the Drive app properties `fsm_sha256`, `fsm_app`,
+  `fsm_album` and `fsm_key` (S3 objects: `fsm_sha256`, `fsm_bucket`, `fsm_key`).
+- Identical media bytes keep one Drive file, also across apps: the index maps
+  the SHA-256 to one blob with a reference count. The file is in the folder of
+  the oldest item that uses it. When that item is deleted and other items still
+  use the file, FSM moves the file to the folder of the next oldest item.
+- A background thread compares a snapshot of the index with the last copy once
+  a minute, and uploads it to `_index/fsm.db` only when it changed. The service
+  also saves the copy when it stops.
+- Uploads go in chunks of 8 MiB in one resumable session. After a failed or
+  stalled chunk, FSM asks Drive for the received bytes and continues from the
+  first missing byte (5 attempts).
 - The media routes and the S3 routes write, read and delete the file bytes in
   Drive. The SQLite index (`fsm.db`) stays local and keeps the Drive file ID of
   each file.
@@ -172,11 +193,22 @@ journalctl -u fsm-application -f
 An application keeps FSM keys in its own records. To move a file from another FSM host, import it under the same key, so that every stored reference still finds it:
 
 ```bash
-.venv/bin/python -m src.import_media --app annotations --album model-releases \
+.venv/bin/python -m src.presentation.cli.import_media --app annotations --album model-releases \
   --key <32 hex characters> --file <path> --sha256 <expected sha256>
 ```
 
 The import uses the normal storage path (Google Drive, deduplication and the index). It refuses a key of another form, a key that the application already has, and a file with another SHA-256.
+
+### Put the Drive files in the folder layout
+
+Files stored before v0.5.0 are flat in the root folder. This command moves each indexed Drive file to its layout folder, gives it its layout name and app properties, and saves the index copy. It changes no index row and deletes nothing. A file that is already in place is not changed, so the command can run again at any time (for example after a failed move of a shared file).
+
+```bash
+.venv/bin/python -m src.presentation.cli.drive_layout --dry-run
+.venv/bin/python -m src.presentation.cli.drive_layout
+```
+
+The output shows the counts and the names of the root files that the index does not use. Those files are not deleted.
 
 ## Uninstall
 
