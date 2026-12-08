@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.1 - 2026-12-08
+
+### Features
+
+- Import one local file under an existing media key (`python -m src.import_media`), so that a file moved from another FSM host keeps the key that the applications store. The import refuses a key of another form, a key that the application already has, and a file with another SHA-256.
+
 ## v0.4.0 - 2026-12-08
 
 ### Features
