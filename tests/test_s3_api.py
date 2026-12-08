@@ -32,6 +32,7 @@ def _free_port() -> int:
 
 @pytest.fixture()
 def live_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FSM_STORAGE_BACKEND", "local")
     monkeypatch.setenv("FSM_STORAGE_ROOT", str(tmp_path / "storage"))
     monkeypatch.setenv("FSM_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("FSM_RUNTIME_ROOT", str(tmp_path / "runtime"))
