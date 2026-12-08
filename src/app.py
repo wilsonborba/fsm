@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from typing import Optional
+
+import httpx
+
 from fastapi import FastAPI, Request, Response
 
 from src.core.logs import configure_logging
 from src.core.settings import load_settings
 from src.core.utils import s3_xml
 from src.dal.local.object_storage_adapter import ObjectStorageAdapter
-from src.dal.local.storage_adapter import LocalStorageAdapter
+from src.dal.local.storage_adapter import MediaStorageAdapter
+from src.dal.remote.google_drive import GoogleDriveClient
 from src.domain.services.auth_service import AuthService
 from src.domain.services.media_service import MediaService
 from src.domain.services.s3_auth_service import S3AuthService
@@ -16,14 +21,17 @@ from src.presentation.routes.media_routes import router as media_router
 from src.presentation.routes.s3_routes import router as s3_router
 
 
-def create_app() -> FastAPI:
+def create_app(drive_http: Optional[httpx.Client] = None) -> FastAPI:
+    """``drive_http`` replaces the Google Drive HTTP client in tests."""
     settings = load_settings()
     configure_logging(settings.log_level)
 
-    storage_adapter = LocalStorageAdapter(settings)
+    drive = GoogleDriveClient(settings.gdrive, http=drive_http) if settings.gdrive else None
+
+    storage_adapter = MediaStorageAdapter(settings, drive)
     storage_adapter.ensure_runtime_directories()
 
-    object_storage_adapter = ObjectStorageAdapter(settings)
+    object_storage_adapter = ObjectStorageAdapter(settings, drive)
     object_storage_adapter.ensure_runtime_directories()
 
     auth_service = AuthService(settings)
