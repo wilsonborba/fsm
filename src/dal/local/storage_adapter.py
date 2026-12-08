@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import mimetypes
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,15 @@ logger = logging.getLogger(__name__)
 
 # A local file path, or the bytes of a Google Drive file.
 BlobContent = Union[Path, Iterator[bytes]]
+
+# The form of the keys that FSM gives (``uuid4().hex``). An import keeps an
+# existing key only when it has this form.
+MEDIA_KEY = re.compile(r"[0-9a-f]{32}")
+
+
+class MediaKeyError(ValueError):
+    """An existing media key that cannot be used: a bad form, or a key that
+    the app already has."""
 
 
 def open_blob(
@@ -97,9 +107,17 @@ class MediaStorageAdapter:
         album: str,
         upload_file: UploadFile,
         force_duplicate: bool = False,
+        media_key: Optional[str] = None,
     ) -> MediaItem:
+        """Stores one upload. ``media_key`` keeps an existing key (an import
+        of a file that an app already references); otherwise FSM makes one."""
         normalized_app = normalize_slug(app_slug)
         normalized_album = normalize_slug(album)
+        if media_key is not None:
+            if not MEDIA_KEY.fullmatch(media_key):
+                raise MediaKeyError("The media key must be 32 lowercase hexadecimal characters")
+            if self.get_item(normalized_app, media_key) is not None:
+                raise MediaKeyError("The app already has this media key")
         now = datetime.now(timezone.utc)
         original_filename = upload_file.filename or "upload"
         suffix = Path(original_filename).suffix.lower()
@@ -108,7 +126,7 @@ class MediaStorageAdapter:
             suffix = guessed_extension.lower()
 
         content_type = upload_file.content_type or "application/octet-stream"
-        media_key = uuid4().hex
+        media_key = media_key or uuid4().hex
 
         temp_dir = self.storage_root / "tmp"
         temp_dir.mkdir(parents=True, exist_ok=True)
