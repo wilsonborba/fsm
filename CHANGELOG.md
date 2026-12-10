@@ -1,3 +1,7 @@
+## 0.5.1
+
+- Explicitly close opened Drive download responses on completion, failed send or recipient disconnect, including before the first body byte. This prevents deferred generator cleanup from reentering the HTTP connection pool lock. Preserve existing storage, app ownership and byte-verification contracts.
+
 # Changelog
 
 ## v0.5.0 - 2026-12-08

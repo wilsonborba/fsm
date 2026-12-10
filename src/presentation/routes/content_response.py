@@ -4,10 +4,30 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import quote
 
+import anyio
+from starlette.concurrency import run_in_threadpool
+
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.responses import Response
 
 from src.dal.local.storage_adapter import BlobContent
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """Close upstream bytes on completion, disconnect or failed HTTP send."""
+
+    def __init__(self, content, **kwargs):
+        self._owned_content = content
+        super().__init__(content, **kwargs)
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            close = getattr(self._owned_content, "close", None)
+            if close is not None:
+                with anyio.CancelScope(shield=True):
+                    await run_in_threadpool(close)
 
 
 def _content_disposition(filename: str) -> str:
@@ -31,4 +51,4 @@ def content_response(
     headers = {**headers, "Content-Length": str(size_bytes)}
     if filename is not None:
         headers["Content-Disposition"] = _content_disposition(filename)
-    return StreamingResponse(content, media_type=media_type, headers=headers)
+    return ClosingStreamingResponse(content, media_type=media_type, headers=headers)
