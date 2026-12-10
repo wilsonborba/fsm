@@ -218,3 +218,12 @@ The output shows the counts and the names of the root files that the index does 
 
 Use `./scripts/uninstall.sh --purge-data` to also remove generated storage/runtime data.
 
+
+### Download response ownership
+
+A media GET owns its upstream response from opening until completion or recipient
+disconnect, including a recipient that stops before the first byte.
+The existing authenticated album listing returns indexed integrity metadata without
+opening Drive bytes; indexed existence does not guarantee remote byte availability.
+No HEAD or Range support is implied. Consumers retain bounded retrieval/fallback,
+and release delivery still requires a full download checksum.

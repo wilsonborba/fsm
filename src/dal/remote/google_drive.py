@@ -9,6 +9,7 @@ error messages.
 from __future__ import annotations
 
 import threading
+from contextlib import closing
 import time
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Tuple
@@ -53,6 +54,36 @@ def _next_byte(range_header: Optional[str]) -> int:
     if not range_header:
         return 0
     return int(range_header.rsplit("-", 1)[1]) + 1
+
+
+class DownloadStream(Iterator[bytes]):
+    """Owns the HTTP response even before the first byte is requested."""
+
+    def __init__(self, response: httpx.Response):
+        self._response = response
+        self._chunks = iter(response.iter_bytes(STREAM_BLOCK_BYTES))
+        self._closed = False
+
+    def __iter__(self) -> "DownloadStream":
+        return self
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            raise StopIteration
+        try:
+            return next(self._chunks)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._chunks.close()
+        finally:
+            self._response.close()
 
 
 class GoogleDriveClient:
@@ -340,17 +371,11 @@ class GoogleDriveClient:
                 raise DriveFileMissing("The Google Drive file of this item does not exist")
             raise DriveError(f"Google Drive download failed with HTTP {response.status_code}")
 
-        def chunks() -> Iterator[bytes]:
-            try:
-                yield from response.iter_bytes(STREAM_BLOCK_BYTES)
-            finally:
-                response.close()
-
-        return chunks()
+        return DownloadStream(response)
 
     def read_to(self, file_id: str, destination: Path) -> None:
-        with destination.open("wb") as target:
-            for chunk in self.open_download(file_id):
+        with destination.open("wb") as target, closing(self.open_download(file_id)) as stream:
+            for chunk in stream:
                 target.write(chunk)
 
     def delete(self, file_id: str) -> None:
