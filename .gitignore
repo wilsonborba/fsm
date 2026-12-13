@@ -18,3 +18,7 @@ runtime/
 build/
 *.egg-info/
 
+# Local docs and cache
+/docs/
+/.cache/
+
